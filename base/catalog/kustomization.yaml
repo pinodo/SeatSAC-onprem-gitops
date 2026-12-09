@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+  - hpa.yaml
+  - networkpolicy.yaml
+  - podmonitor.yaml
+  - externalsecret.yaml   # 6.1.4 Secrets Manager → catalog-secrets (wave -3)
+  - flyway-job.yaml

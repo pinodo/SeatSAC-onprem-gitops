@@ -1,0 +1,143 @@
+# CodeRabbit AI 코드 리뷰 설정 (SeatSAC-gitops) — https://docs.coderabbit.ai/reference/configuration
+# 리뷰 기본값(언어·톤·profile·승인 방식·gitleaks 끔)은 SeatSAC .coderabbit.yaml과 같게 둔다. 경로별 지침만 이 레포용이다
+# Public 레포라 무료 플랜으로 전체 리뷰가 된다. 설치는 조직 owner가 CodeRabbit GitHub App의 Repository access에 이 레포를 추가한다
+# build-push 봇의 태그 커밋은 PR 없이 main에 바로 들어가므로 리뷰 대상이 아니다(사람 PR만 리뷰된다)
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: ko-KR
+tone_instructions: "한국어로 간결하게. 배포 장애·보안·계약(SeatSAC docs/service-runtime-contract.md) 위반을 우선하고, 취향 문제는 짧게 제안만 한다."
+
+reviews:
+  profile: chill
+  request_changes_workflow: false    # 승인·변경요청은 사람(저장소 소유자)이 한다
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "^main$"
+
+  path_filters:
+    - "!charts/**"
+    - "!**/*.tgz"
+
+  # 경로별 리뷰 지침. 이름·값의 기준은 SeatSAC docs/service-runtime-contract.md(런타임 계약)와 이 레포 README
+  path_instructions:
+    - path: "**"
+      instructions: >
+        이 레포는 Public이다(ADR-74). 12자리 계정 ID, AWS 서비스 주소(amazonaws 도메인의 RDS·Valkey·SQS·Cognito·ECR), images의 newName,
+        kind: Secret 매니페스트, 키·토큰·비밀번호가 어떤 파일에든 보이면 반드시 지적한다.
+        엔드포인트는 ${키}(Terraform ConfigMap cinema-infra-endpoints)로만, 레지스트리는 Terraform ArgoCD Application이 붙인다.
+        이 레포의 main 머지 = staging 배포다. 클러스터 동작이 바뀌는 변경은 요약에 "배포 영향"으로 명시한다.
+        booking과 gateway(블루/그린)를 한 PR에서 같이 배포하게 바꾸면 지적한다(노드 2대, 동시 블루/그린 금지).
+
+    - path: "overlays/staging/*/image-tag/**"
+      instructions: >
+        이미지 태그 전용 Component다. 평소에는 SeatSAC build-push 봇(seatsac-build-push[bot])만 newTag를 바꾼다.
+        사람 PR이면 롤백(이전 태그 커밋 revert)인지 확인하고, 태그는 git SHA 7자리(소문자 16진수)여야 한다. latest·브랜치 이름은 지적한다.
+        newName이 추가되면 계정 ID가 들어가므로 반드시 지적한다.
+
+    - path: "overlays/staging/*/kustomization.yaml"
+      instructions: >
+        {svc}-config의 키는 런타임 계약 3장 이름만 쓴다(SPRING_* 표준 바인딩, APP_* 앱 고유). 새 키가 보이면 계약 문서에 있는지 묻는다.
+        ${...} 자리는 DB_HOST·VALKEY_HOST·SQS_NOTIFICATION_URL·COGNITO_ISSUER_URI·COGNITO_CLIENT_ID·PORTONE_STORE_ID·PORTONE_CHANNEL_KEY_TOSSPAY(payment만, ADR-112)와
+        🆕 MSA 고도화(SeatSAC 런타임 계약 3장 cinema-infra-endpoints 표): 서비스별 RDS DB_HOST_{BOOKING,PAYMENT,USER,CATALOG,COUPON}(자기 서비스 것만 — 다른 서비스 키면 지적, ADR-115) ·
+        메시징 SNS_{BOOKING,CATALOG}_EVENTS_ARN·SQS_{COUPON,PAYMENT}_COMMANDS_URL·SQS_BOOKING_REPLIES_URL·SQS_USER_BOOKING_EVENTS_URL(ADR-117)만 허용한다. 다른 이름이면 Terraform infra_endpoints.tf에 없는 키라 기동 실패다.
+        DB_HOST(기존 공용 인스턴스)에서 DB_HOST_{SVC}로 바꾸는 PR은 base/{svc}/flyway-job.yaml의 configMapKeyRef key도 같은 PR에서 바뀌었는지 본다(런북 8-E 3 ④).
+        ai(Python)는 ${...} 치환이 없다 — overlays/staging/ai의 ai-config에 ${...}가 보이면 지적한다(AI_VALKEY_HOST·PUBLIC_API_BASE_URL은 cinema-infra-endpoints에서 이름 그대로 읽는다). ai-config 키는 런타임 계약 9-1 표의 APP_ENV·APP_AI_*만.
+        엔드포인트·URL을 값으로 직접 적으면 지적한다(서비스 간 주소 http://{svc}:8080 과, 런타임 계약 3장 표에 값이 그대로 적힌 외부 공개 API 주소 — payment APP_PORTONE_API_BASE_URL=https://api.portone.io — 은 허용).
+        configMapGenerator의 sync-wave는 "-2"(Flyway Job -1보다 먼저)여야 한다. images 블록을 overlay에 직접 두면 지적한다(image-tag Component로).
+        블루/그린 서비스(booking·gateway)는 components에 ../../../components/rollout 이 있어야 한다.
+
+    - path: "base/**"
+      instructions: >
+        모든 서비스 공통 규칙(런타임 계약 1·2장): 포트 8080 하나, 포트 이름 http, 라벨 app.kubernetes.io/name={svc}·app.kubernetes.io/part-of=cinema.
+        securityContext runAsNonRoot·숫자 UID·readOnlyRootFilesystem·allowPrivilegeEscalation false·capabilities drop ALL, 쓰기는 /tmp emptyDir만.
+        startupProbe·readinessProbe(/actuator/health/readiness)·livenessProbe(/actuator/health/liveness), preStop sleep 5, terminationGracePeriodSeconds 35.
+        requests cpu·memory와 limits memory는 계약 2장 표 값과 같아야 하고 limits cpu는 두지 않는다. 값이 바뀌면 계약 문서도 바뀌었는지 묻는다.
+        envFrom 순서는 cinema-infra-endpoints → {svc}-config → {svc}-secrets(gateway는 secrets 없음). 이름만 참조하고 Secret을 만들지 않는다.
+        이미지는 이름 cinema/{svc}만 쓴다(태그·레지스트리 없음).
+
+    - path: "base/ai/**"
+      instructions: >
+        ⚠️AI ai(Python, SeatSAC ADR-86·런타임 계약 2·9장). Deployment 롤링(maxUnavailable 0, maxSurge 1), replicas 1 고정, HPA 없음이 맞다.
+        🆕 ADR-120(6.4.1): ai는 **자기 인스턴스 ai_db만** 쓴다 — Flyway 훅 Job ai-flyway(flyway-job.yaml, ai_migrator·ai-migrator-secrets)와
+        rds-ca 볼륨(ConfigMap rds-ca-bundle)·DB_HOST_AI는 허용. ai-flyway는 nodeSelector·toleration 없이 일반 노드에서 돈다(ng-ai 0대여도).
+        nodeSelector cinema/workload: ai 와 toleration(cinema/workload=ai:NoSchedule)이 둘 다 있어야 한다 — 빠지면 ai가 ng-a·ng-c에 떠서 좌석 데모 노드를 잡아먹는다.
+        requests 250m·1Gi, limits memory 1.5Gi(1536Mi), cpu limit 없음. envFrom은 cinema-infra-endpoints → ai-config → ai-secrets.
+        다른 서비스 DB·기존 Valkey 설정(DB_HOST·DB_HOST_{BOOKING,PAYMENT,USER,CATALOG,COUPON}·VALKEY_HOST)이 들어오면 지적한다
+        (ai는 다른 서비스 DB·기존 Valkey에 연결하지 않는다 — 런타임 계약 9-2).
+        컨테이너 이름은 ai여야 한다(SeatSAC np-check.sh가 컨테이너 이름으로 exec).
+
+    - path: "base/*/flyway-job.yaml"
+      instructions: >
+        ArgoCD Sync 훅 Job: hook Sync, sync-wave "-1", hook-delete-policy BeforeHookCreation, backoffLimit 0 이어야 한다(PreSync로 바꾸면 첫 배포 때 ConfigMap보다 먼저 돌아 실패).
+        flyway 이미지는 flyway/flyway:11.7.2 고정. initContainer는 같은 앱 이미지(cinema/{svc})로 /app/db/migration을 복사한다.
+        호스트 env(configMapKeyRef cinema-infra-endpoints — 🆕 서비스별 인스턴스 키 DB_HOST_{SVC}, ai는 DB_HOST_AI)가 FLYWAY_URL보다 앞에 있어야 $(…)가 치환된다.
+        FLYWAY_URL에서 useSsl=true·serverSslCert=/etc/rds-ca/rds-ca.pem 이 빠지거나 trustServerCertificate=true·disableSslHostnameVerification=true 가 되면 지적한다(인증서 검증 끔).
+        계정은 {svc}-migrator-secrets만 쓴다. 앱 Secret이나 마스터 계정을 쓰면 지적한다.
+
+    - path: "base/{booking,gateway}/**"
+      instructions: >
+        Argo Rollouts 블루/그린: activeService {svc}, previewService {svc}-preview, prePromotionAnalysis(analysis/), scaleDownDelaySeconds 60, autoPromotionEnabled 확인.
+        gateway는 HPA가 없어야 한다(블루/그린 중 2개). booking HPA는 1~2, CPU 70%(11/12 4 → 2, 블루/그린 전환 순간 RDS 연결 — SeatSAC 런타임 계약 2·3장).
+
+    - path: "base/gateway/ingress.yaml"
+      instructions: >
+        Ingress 이름 gateway·namespace cinema-staging은 CloudFront가 ALB를 찾는 태그(ingress.k8s.aws/stack)라 바꾸면 지적한다.
+        security-groups는 SG 이름 cinema-staging-alb(ID 금지), target-type ip, 유휴 120초·deregistration 30초, health check는 readiness 경로여야 한다.
+        listen-ports에 443이나 0.0.0.0/0 인바운드를 여는 변경은 ADR-66(CloudFront 원본 구간) 결정과 함께 보아야 한다.
+
+    - path: "base/**/networkpolicy.yaml"
+      instructions: >
+        인바운드 허용은 런타임 계약 6장 표만: ALB(public 서브넷 CIDR 2개만, VPC CIDR 전체 금지)→gateway, gateway→catalog·booking·user·ai·payment(포트원 웹훅, ADR-112), catalog→booking, booking→catalog·payment, user→booking·catalog, rollout-smoke(분석 Job)→booking·gateway, k6-loadtest(부하 테스트 Job, SeatSAC 런북 6-H)→gateway, monitoring→전체(8080).
+        ai는 gateway가 넣은 X-User-Id를 그대로 믿으므로 ai 인바운드에 gateway·monitoring 말고 다른 허용이 생기면 반드시 지적한다.
+        표에 없는 허용, namespaceSelector 전체 허용, egress 제한 추가는 지적한다.
+
+    - path: "base/**/podmonitor.yaml"
+      instructions: >
+        PodMonitor만 쓴다(ServiceMonitor는 active·preview Service가 같은 파드를 두 번 수집). 포트 http, 경로 /actuator/prometheus, 15초,
+        rollouts-pod-template-hash 라벨을 메트릭에 붙여야 블루/그린 분석이 preview 파드를 구분한다.
+
+    - path: "analysis/**"
+      instructions: >
+        블루/그린 분석 조건(런타임 계약 5장): booking은 5xx 비율 ≤ 1% 그리고 booking_payment_call_total의 timeout·error 비율 ≤ 5%(declined 제외),
+        gateway는 5xx 비율 ≤ 1%. 1분 간격 3회, preview 파드(rollouts-pod-template-hash)만. 임계값·메트릭 이름이 바뀌면 지적한다.
+        요청이 0건일 때 0으로 나눠 통과하거나 실패하는 쿼리인지 본다. preview-requests(최소 20건/분)가 빠지면 지적한다(트래픽 0 = 통과가 되어 자동 롤백이 무력해짐).
+        http_server_requests 쿼리에 uri!~"/actuator.*"가 빠지면 지적한다(probe 요청이 분모에 섞임).
+        분석 Job(preview-traffic)은 데이터를 바꾸지 않는 조회만, 토큰·Secret 없이, 이미지 버전 고정, 파드 라벨 app.kubernetes.io/name=rollout-smoke(NetworkPolicy)여야 한다.
+
+    - path: "apps/**"
+      instructions: >
+        App of Apps다. repoURL은 https://github.com/pinodo/SeatSAC-gitops-impl.git (Public, 자격 증명 없음). SSH 주소로 바꾸면 지적한다.
+        root 앱(cinema-root)과 서비스 Application(cinema-{gateway,catalog,booking,user,payment})은 SeatSAC Terraform(envs/staging-k8s/argocd_apps.tf)이 만든다(레지스트리 주소 때문). 여기 추가되면 지적한다.
+        AppProject는 sync-wave -20, 플랫폼 -10, cinema-common -5 순서를 유지한다. 각 앱의 syncPolicy.retry를 지우면 지적한다.
+        Helm 차트 targetRevision은 정확한 버전으로 고정한다. *·latest·범위 표기·CHANGE_ME는 지적한다.
+        AppProject의 sourceRepos·destinations가 넓어지면 이유를 묻는다.
+
+    - path: "components/**"
+      instructions: >
+        kustomize가 Rollout CRD 안의 ConfigMap·Secret·Service·AnalysisTemplate 이름 참조를 바꾸게 하는 설정이다. 경로가 빠지면 해시 이름이 반영되지 않아 파드가 옛 ConfigMap을 본다.
+
+    - path: ".github/**"
+      instructions: >
+        워크플로 권한(permissions)은 최소로, 서드파티 액션·다운로드 도구는 버전 고정과 체크섬 확인인지 본다.
+        gitops-validate의 Public 금지 값 검사·Secret 검사·gitleaks를 약하게 만드는 변경은 반드시 지적한다.
+
+  # gitleaks는 gitops-validate 워크플로가 돌린다 → 중복 알림을 막기 위해 끈다 (SeatSAC와 같음)
+  tools:
+    gitleaks:
+      enabled: false
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "README.md"

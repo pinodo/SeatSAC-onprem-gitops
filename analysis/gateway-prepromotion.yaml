@@ -1,0 +1,102 @@
+# gateway 블루/그린 분석 (3.1.6, OPS-03·04). Rollout prePromotionAnalysis가 preview 파드를 대상으로 돌린다
+#   판정(4분 지연 뒤 1분 × 3회 = 4·5·6분): preview 요청 ≥ 20건/분 · 5xx ≤ 1%
+#   하나라도 실패 → AnalysisRun Failed → Rollout abort: active는 이전 버전 그대로(트래픽 전환 없음 = 자동 롤백),
+#   preview는 abortScaleDownDelaySeconds 뒤 축소. gitops 태그는 새 버전에 남으므로 revert PR로 맞춘다(SeatSAC 런북 6-D)
+#   preview·active 구분: PodMonitor가 붙이는 rollouts_pod_template_hash (Rollout이 preview 해시를 인자로 넘긴다)
+#   AI 경로 제외(3.1.21, ADR-86·78 보완): /api/ai/**는 Claude API 지연·장애로 504·503이 날 수 있어 gateway 자동 롤백 판정에서 뺀다.
+#     gateway(Spring Cloud Gateway)의 http_server_requests는 라우팅한 요청의 uri가 전부 UNKNOWN이라(11/6 실측) uri로는 못 뺀다.
+#     → 전체(http_server_requests)에서 라우트 메트릭 spring_cloud_gateway_requests_seconds_count{routeId="ai"} 몫을 뺀다.
+#     전체 쪽을 그대로 두는 이유: 라우트 밖에서 gateway가 직접 낸 5xx도 계속 잡는다. ai 라우트가 없으면 0을 빼므로 이전과 같다.
+#     라우트 ID "ai"는 SeatSAC services/gateway application.yml(3.3.8)과 같아야 한다. 바꾸면 여기도 바꾼다
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: gateway-prepromotion
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: cinema
+spec:
+  args:
+    - name: preview-hash
+  metrics:
+    # ① preview로 트래픽 — 이 Job이 없으면 preview 요청이 0이라 비율 판정이 의미가 없다(요청 0 = 0%로 통과하던 문제)
+    #    Job 실패 = 조회가 기대한 상태(200)로 답하지 않음(k6 checks < 95% → 종료 코드 99) → 분석 실패.
+    #    404처럼 5xx가 아닌 고장(경로·라우트 깨짐)을 잡는다. 5xx 비율·결제 판정은 아래 Prometheus 지표가 한다
+    - name: preview-traffic
+      provider:
+        job:
+          metadata:
+            labels:
+              app.kubernetes.io/name: rollout-smoke     # NetworkPolicy가 이 라벨로 preview 접근을 허용한다
+              app.kubernetes.io/part-of: cinema
+          spec:
+            backoffLimit: 0
+            activeDeadlineSeconds: 660   # 이미지 pull + preview Ready 대기(최대 150초, setup) + 6분 + 여유
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: rollout-smoke
+                  app.kubernetes.io/part-of: cinema
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 12345
+                  runAsGroup: 12345
+                containers:
+                  - name: k6
+                    image: grafana/k6:1.7.1          # 버전 고정. 올릴 때 PR (tests/k6와 같은 메이저)
+                    args: ["run", "--quiet", "/scripts/gateway-smoke.js"]
+                    env:
+                      - { name: TARGET_URL, value: "http://gateway-preview:8080" }
+                      - { name: DURATION, value: "6m" }   # Ready 직후 시작해도 마지막 측정(6분)까지 덮는다. Ready가 늦으면 그만큼 늦게 끝난다
+                    resources:
+                      requests: { cpu: 50m, memory: 64Mi }
+                      limits: { memory: 128Mi }
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities: { drop: ["ALL"] }
+                    volumeMounts:
+                      - { name: scripts, mountPath: /scripts, readOnly: true }
+                      - { name: tmp, mountPath: /tmp }
+                volumes:
+                  - name: scripts
+                    configMap: { name: rollout-smoke-scripts }    # analysis/kustomization.yaml (해시 없음)
+                  - { name: tmp, emptyDir: {} }
+    # ② 최소 요청 20건/분 — 트래픽이 안 들어갔으면(Job 실패·NetworkPolicy) 통과가 아니라 실패. actuator(프로브)는 세지 않는다
+    - name: preview-requests
+      initialDelay: 4m        # 분석은 preview 확장과 동시에(Ready 전) 시작 → Ready 최대 150초(startupProbe 5초×30, k6 setup 대기와 같음) + k6 시작 + 첫 1분 창 전체 + 스크레이프 15초
+      interval: 1m
+      count: 3
+      failureLimit: 0   # 세 측정 모두 ≥ 20건. preview 기동·k6 시작 지연은 initialDelay: 4m 로 흠수한다
+      successCondition: result[0] >= 20
+      provider:
+        prometheus:
+          address: http://kube-prometheus-stack-prometheus.monitoring.svc:9090
+          query: |
+            clamp_min(
+              (sum(increase(http_server_requests_seconds_count{application="gateway",rollouts_pod_template_hash="{{args.preview-hash}}",uri!~"/actuator.*"}[1m])) or vector(0))
+              - (sum(increase(spring_cloud_gateway_requests_seconds_count{application="gateway",rollouts_pod_template_hash="{{args.preview-hash}}",routeId="ai"}[1m])) or vector(0)),
+            0)
+    # ③ 5xx ≤ 1% (런타임 계약 5장)
+    - name: http-5xx-ratio
+      initialDelay: 4m        # 분석은 preview 확장과 동시에(Ready 전) 시작 → Ready 최대 150초(startupProbe 5초×30, k6 setup 대기와 같음) + k6 시작 + 첫 1분 창 전체 + 스크레이프 15초
+      interval: 1m
+      count: 3
+      failureLimit: 0
+      successCondition: result[0] <= 0.01
+      provider:
+        prometheus:
+          address: http://kube-prometheus-stack-prometheus.monitoring.svc:9090
+          query: |
+            clamp_min(
+              (sum(rate(http_server_requests_seconds_count{application="gateway",rollouts_pod_template_hash="{{args.preview-hash}}",uri!~"/actuator.*",status=~"5.."}[1m])) or vector(0))
+              - (sum(rate(spring_cloud_gateway_requests_seconds_count{application="gateway",rollouts_pod_template_hash="{{args.preview-hash}}",routeId="ai",httpStatusCode=~"5.."}[1m])) or vector(0)),
+            0)
+            /
+            ((
+              (sum(rate(http_server_requests_seconds_count{application="gateway",rollouts_pod_template_hash="{{args.preview-hash}}",uri!~"/actuator.*"}[1m])) or vector(0))
+              - (sum(rate(spring_cloud_gateway_requests_seconds_count{application="gateway",rollouts_pod_template_hash="{{args.preview-hash}}",routeId="ai"}[1m])) or vector(0))
+            ) > 0 or vector(1))
