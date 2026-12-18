@@ -1,0 +1,7 @@
+# 모든 서비스·Flyway Job이 envFrom으로 받는 엔드포인트 ConfigMap (앱 레포 docs/service-runtime-contract.md 3장)
+# 클러스터 안 주소라 Public 레포에 평문으로 둔다(ADR-127). 키 이름은 EKS와 같게 유지해 {svc}-config의 ${키}를 바꾸지 않는다
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: cinema-onprem
+resources:
+  - cinema-infra-endpoints.yaml
