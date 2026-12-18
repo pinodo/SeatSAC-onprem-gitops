@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           fail=0
-          for k in $(find base overlays apps analysis -name kustomization.yaml | sort); do
+          for k in $(find bootstrap apps platform data base overlays analysis -name kustomization.yaml 2>/dev/null | sort); do   # legacy-eks/는 검사하지 않는다(보관)
             grep -q '^kind: Component' "$k" && continue   # image-tag 등 Component는 overlay 빌드에 포함된다
             d=$(dirname "$k")
             echo "::group::$d"
@@ -49,7 +49,7 @@ jobs:
       - name: 비밀 값 금지 (Secret 매니페스트 없음)
         run: |
           if grep -rIl --include='*.yaml' -E '^kind:\s*Secret\b' . ; then
-            echo "::error::Secret 매니페스트는 gitops에 두지 않는다 (Terraform이 생성)"; exit 1; fi
+            echo "::error::평문 Secret 매니페스트는 gitops에 두지 않는다 (SealedSecret 암호문만, ADR-133)"; exit 1; fi
       - name: 블루/그린 분석 회차 ID (숫자)
         run: |
           # 틀린 회차면 분석 Job이 404로 실패 → 모든 booking 배포가 abort된다 (SeatSAC 런북 6-D-0으로 고른다)
