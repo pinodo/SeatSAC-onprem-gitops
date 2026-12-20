@@ -57,7 +57,7 @@ legacy-eks/                 EKS 시절 apps · base · components · overlays/st
 
 | 단계 | 이 레포에서 | 상태 |
 | --- | --- | --- |
-| P3 | `bootstrap/` · `apps/onprem/` · `platform/*` | ⏳ |
+| P3 | `bootstrap/` · `apps/onprem/` · `platform/*` · `observability/`·`analysis/` namespace 전환(`cinema-staging` → `cinema-onprem`, `rules.test.yaml` series 포함, 결제 비교 대시보드의 CloudWatch SQS 패널 → `elasticmq_queue_messages`) · `.coderabbit.yaml` 경로 | ⏳ |
 | P4 | `data/*` | ⏳ |
 | P5 | `base/*` · `overlays/onprem/*` (`common`은 완료) · `platform/cloudflared` | ⏳ |
 
